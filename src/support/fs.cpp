@@ -24,11 +24,13 @@
 namespace cxf::fs {
 namespace {
 
+#if defined(_WIN32)
 [[nodiscard]] Status io_error(std::string_view what, const Path& path,
                               std::string_view detail) {
   return make_error(Code::kStorageIo, std::string(what), std::string(path) + " " +
                                                                   std::string(detail));
 }
+#endif
 
 /// True when a path component list contains a parent reference.
 [[nodiscard]] bool has_parent_component(std::string_view path) {
@@ -862,12 +864,16 @@ Status ensure_directory(const Path& path) {
   if (valid.failed()) {
     return valid;
   }
-  std::string current;
+  // An absolute path stays absolute.
+  std::string current = path.front() == '/' ? "/" : "";
   for (const std::string_view part : split(path, '/')) {
     if (part.empty()) {
       continue;
     }
-    current = current.empty() ? std::string(part) : current + "/" + std::string(part);
+    if (!current.empty() && current.back() != '/') {
+      current.push_back('/');
+    }
+    current.append(part);
     if (::mkdir(current.c_str(), 0755) != 0 && errno != EEXIST) {
       return make_error(Code::kStorageIo, "mkdir failed", current);
     }

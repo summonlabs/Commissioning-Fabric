@@ -391,7 +391,6 @@ CXF_TEST(adversarial, flipped_bits_in_the_journal_are_detected) {
 
   // Every header byte of the first frame (a frame that is followed by more
   // data, so damage cannot be excused as a torn tail).
-  int index = 0;
   for (std::size_t offset = 0; offset < cxf::kFrameHeaderBytes; ++offset) {
     const std::string work = fresh_copy(reference, home, "hdr-" + std::to_string(offset));
     REQUIRE(cxf::test::flip_bit(work + "/" + journal, offset, 3));
@@ -402,7 +401,6 @@ CXF_TEST(adversarial, flipped_bits_in_the_journal_are_detected) {
     } else {
       CHECK(cxf::test::is_storage_failure(recovery.code));
     }
-    ++index;
   }
 
   // Body bytes are covered by both the CRC and the digest: they must be caught.

@@ -404,16 +404,10 @@ Status run_evaluate(const Cli& cli, const ParsedCommand& command) {
   const cxf::ReadinessResult& value = result.value();
   print_outcome(*cli.out, value.outcome);
   write_line(*cli.out, "plan=" + value.plan.str());
-  // The plan digest is a property of the retained plan, so it is read back from
-  // the candidate rather than assumed: a plan that was not retained has no
-  // digest to report.
-  const Outcome<cxf::CandidateView> view = cli.fabric->view(request.value().candidate);
-  if (view.ok() && view.value().plan.has_value()) {
-    write_line(*cli.out,
-               "plan_digest=" + cxf::compute_plan_digest(*view.value().plan).hex());
-  } else {
-    write_line(*cli.out, "plan_digest=none");
-  }
+  // The digest belongs to the plan named above. A replay answers with the plan of
+  // that request, which need not be the newest plan of the candidate.
+  write_line(*cli.out, "plan_digest=" + (value.plan_digest.empty() ? std::string("none")
+                                                                    : value.plan_digest.hex()));
   write_line(*cli.out, "readiness_digest=" + value.report.digest.hex());
   write_block(*cli.out, cxf::render_report(value.report));
   print_candidate_state(cli, request.value().candidate);
@@ -753,6 +747,85 @@ Status run_verify(const Cli& cli, const ParsedCommand& command) {
   return Status::success();
 }
 
+/// Read the fields of a command the way its handler will read them.
+[[nodiscard]] Status check_fields(const ParsedCommand& command, cxf::Timestamp now) {
+  const std::string& name = command.name();
+  const cxf::FabricOptions defaults;
+  if (name == "admit") {
+    return cxf::parse_admit(command).status();
+  }
+  if (name == "identify") {
+    return cxf::parse_identify(command).status();
+  }
+  if (name == "place") {
+    return cxf::parse_place(command).status();
+  }
+  if (name == "evidence") {
+    return cxf::parse_evidence(command, defaults, now).status();
+  }
+  if (name == "evaluate") {
+    return cxf::parse_evaluate(command).status();
+  }
+  if (name == "authorize") {
+    return cxf::parse_authorize(command, defaults).status();
+  }
+  if (name == "report") {
+    return cxf::parse_report(command).status();
+  }
+  if (name == "quarantine") {
+    return cxf::parse_quarantine(command).status();
+  }
+  if (name == "release") {
+    return cxf::parse_release(command).status();
+  }
+  if (name == "cancel") {
+    return cxf::parse_cancel(command).status();
+  }
+  if (name == "facility") {
+    return cxf::parse_facility(command).status();
+  }
+  if (name == "status") {
+    return cxf::parse_status(command).status();
+  }
+  if (name == "explain") {
+    return cxf::parse_explain(command).status();
+  }
+  if (name == "events") {
+    return cxf::parse_events(command).status();
+  }
+  return cxf::validate_command_fields(command);
+}
+
+/// A command that only reads, or only rewrites what is there, needs a store. A
+/// mistyped directory must not become an empty store that verifies as sound.
+[[nodiscard]] Status check_store_present(std::string_view command, const std::string& directory) {
+  constexpr std::string_view kReaders[] = {"store",  "status",     "explain", "list",
+                                           "events", "checkpoint", "verify"};
+  bool reads = false;
+  for (const std::string_view reader : kReaders) {
+    reads = reads || reader == command;
+  }
+  if (!reads) {
+    return Status::success();
+  }
+  const Status valid = cxf::fs::validate_path(directory);
+  if (valid.failed()) {
+    return valid;
+  }
+  for (const std::string_view file : {std::string_view("fabric.journal"),
+                                      std::string_view("fabric.snapshot")}) {
+    const Outcome<bool> present = cxf::fs::exists(cxf::fs::join(directory, file));
+    if (!present.ok()) {
+      return present.status();
+    }
+    if (present.value()) {
+      return Status::success();
+    }
+  }
+  return make_error(Code::kStorageUnavailable,
+                    "there is no store in this directory; init creates one", directory);
+}
+
 [[nodiscard]] Status check_batch_source(const std::vector<std::string_view>& arguments) {
   if (arguments.size() != 1) {
     return make_error(Code::kFieldOutOfRange, "batch takes exactly one source: <file> or -",
@@ -880,6 +953,10 @@ int main(int argc, char** argv) {
         cxf::parse_command_arguments(invocation.command, invocation.arguments);
     if (parsed.ok()) {
       command = parsed.value();
+      preflight = check_fields(command, cxf::SystemClock().now());
+      if (preflight.ok()) {
+        preflight = check_store_present(invocation.command, invocation.store);
+      }
     } else {
       preflight = parsed.status();
     }

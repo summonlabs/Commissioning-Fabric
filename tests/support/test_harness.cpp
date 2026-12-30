@@ -340,7 +340,7 @@ int run_all(int argc, char** argv) {
     const std::string_view arg = argv[i] == nullptr ? std::string_view{} : argv[i];
     if (arg == "--suite" && i + 1 < argc) {
       s.options.suite = argv[++i];
-    } else if (arg == "--filter" && i + 1 < argc) {
+    } else if ((arg == "--filter" || arg == "--case") && i + 1 < argc) {
       s.options.filter = argv[++i];
     } else if (arg == "--seed" && i + 1 < argc) {
       if (!parse_seed(argv[++i], s.options.seed)) {

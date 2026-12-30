@@ -76,7 +76,7 @@ class ChildProcess {
 #if defined(_WIN32)
   std::intptr_t process_{ -1 };
 #else
-  int pid_{-1};
+  int child_{-1};
 #endif
   std::uint64_t pid_{0};
   int exit_code_{-1};

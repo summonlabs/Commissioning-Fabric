@@ -18,6 +18,7 @@
 #include "cxf/model/record.hpp"
 #include "cxf/support/clock.hpp"
 #include "cxf/support/fs.hpp"
+#include "cxf/support/serial.hpp"
 #include "cxf/support/status.hpp"
 #include "cxf/types/generations.hpp"
 
@@ -50,6 +51,12 @@ struct GroupEntry {
     ar("body", body);
   }
 };
+
+/// The entries of a group are bounded by the frame body that carries them, which
+/// holds a kind and a length for each: a snapshot has one entry for every record
+/// of the store.
+template <>
+inline constexpr std::size_t kMaxItemsOf<GroupEntry> = kMaxFrameBodyBytes / 5u;
 
 /// The unit of atomic publication: all entries of one accepted mutation are
 /// written as a single frame, so a torn write can never publish half of it.

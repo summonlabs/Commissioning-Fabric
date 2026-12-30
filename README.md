@@ -219,7 +219,8 @@ crash between publishing a snapshot and resetting the journal.
 deterministic replay contract: 16384 retained events, 8192 retained request
 results, 16 retained authorities and 4 retained plans per candidate, 4096
 evidence records per candidate. Text fields are bounded at 4096 bytes, blob
-fields at 1 MiB, frame bodies at 64 MiB.
+fields at 1 MiB, frame bodies at 64 MiB. The journal is bounded at 512 MiB, which
+is what recovery reads: a commit beyond that is refused with `FieldTooLong`.
 
 **Exclusion.** `fabric.lock` is held through an operating-system lock
 (a non-shared handle on Windows, `flock(LOCK_EX | LOCK_NB)` elsewhere). A second
@@ -282,7 +283,7 @@ quoted with double quotes to contain spaces.
     place candidate=NAME evidence=N site=N rack=N position=TOKEN
           [topology=N] [request=N]
     evidence candidate=NAME dimension=DIM subject=TOKEN verdict=V source=S
-             [source_name=TOKEN] [detail=TEXT] [observed=RFC3339]
+             observed=RFC3339|now [source_name=TOKEN] [detail=TEXT]
              [age=SECONDS|never] [site=N] [rack=N] [position=TOKEN] [request=N]
     evaluate candidate=NAME [request=N]
     authorize candidate=NAME plan=N digest=HEX [validity=SECONDS|never] [request=N]
@@ -316,7 +317,7 @@ A worked commissioning journey:
         dep=rack:rack7:5 dep=power_feed:pdu-a:9
     commissioning-fabric --store /srv/cxf evidence candidate=dc1-rack7-node03 \
         dimension=identity subject=registry-asset-7781 verdict=satisfied \
-        source=observed source_name=asset-registry age=3600
+        source=observed source_name=asset-registry observed=now age=3600
     commissioning-fabric --store /srv/cxf identify candidate=dc1-rack7-node03 \
         asset=7781 registry=registry-asset-7781 evidence=1 serial=SN-7781
     # ... placement, then one observation per readiness dimension ...
@@ -427,7 +428,7 @@ prefix, configured `tests/downstream` out of tree with
 warning policy, and ran it against a store it created:
 `downstream-consumer: ok dims=10 ready=false commit=3`.
 
-**Automated proof set.** Nine CTest suites, all passing on this host:
+**Automated proof set.** Seventeen CTest suites, all passing on this host:
 
 | Test | Scope | Result |
 | --- | --- | --- |
@@ -440,6 +441,7 @@ warning policy, and ran it against a store it created:
 | `cxf.multiprocess` | 2 tests with sequential independent processes on one store | pass |
 | `cxf.e2e_cli` | 7 tests driving the built CLI as a child process | pass |
 | `cxf.package` | install, out-of-tree find_package consumer, build and run | pass |
+| `cxf.contract.*` | 8 programs, one for each promise above: evidence, binding, activation, replay, journal, snapshot, input, tool | pass |
 
 The complete automated proof set is registered with CTest. Run it with:
 

@@ -19,7 +19,10 @@ param(
   [string]$BuildDir = "",
   [string]$Config = "",
   [string]$ConsumerCxxFlags = "",
-  [string]$ConsumerLinkFlags = ""
+  [string]$ConsumerLinkFlags = "",
+  # The compiler of the library when it is not the one of Visual Studio: a C++
+  # library links only into a consumer built with the same compiler.
+  [string]$CxxCompiler = ""
 )
 
 $ErrorActionPreference = 'Stop'
@@ -66,7 +69,8 @@ if (-not [string]::IsNullOrEmpty($Config)) { $libraryConfig = $Config }
 # Windows PowerShell 5.1 has no $IsWindows, so the platform is detected from
 # the environment variable every supported Windows shell sets.
 $consumerConfig = $libraryConfig
-if ($env:OS -eq 'Windows_NT' -and [string]::IsNullOrEmpty($env:VSCMD_VER)) {
+if ($env:OS -eq 'Windows_NT' -and [string]::IsNullOrEmpty($env:VSCMD_VER) -and
+    [string]::IsNullOrEmpty($CxxCompiler)) {
   $configureArgs = @('-S', $downstream, '-B', $consumerBuild, '-G', 'Visual Studio 17 2022', '-A', 'x64',
                      "-DCMAKE_PREFIX_PATH=$prefix")
 } else {
@@ -75,6 +79,9 @@ if ($env:OS -eq 'Windows_NT' -and [string]::IsNullOrEmpty($env:VSCMD_VER)) {
   $consumerConfig = ''
 }
 # A library built with a sanitizer links only into a consumer built with it.
+if (-not [string]::IsNullOrEmpty($CxxCompiler)) {
+  $configureArgs += "-DCMAKE_CXX_COMPILER=$CxxCompiler"
+}
 if (-not [string]::IsNullOrEmpty($ConsumerCxxFlags)) {
   $configureArgs += "-DCMAKE_CXX_FLAGS_INIT=$ConsumerCxxFlags"
 }

@@ -24,6 +24,11 @@ inline constexpr std::size_t kMaxTextFieldBytes = 4096;
 inline constexpr std::size_t kMaxBlobFieldBytes = 1u << 20;   // 1 MiB
 inline constexpr std::size_t kMaxCollectionItems = 1u << 16;  // 65536
 
+/// How many items a collection of one type may hold. A record that is bounded by
+/// the frame it travels in states its own limit next to its definition.
+template <typename T>
+inline constexpr std::size_t kMaxItemsOf = kMaxCollectionItems;
+
 /// Appends canonical little-endian encodings to an in-memory byte buffer.
 class SerialWriter {
  public:

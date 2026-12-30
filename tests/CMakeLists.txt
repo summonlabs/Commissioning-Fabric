@@ -35,6 +35,8 @@ target_compile_definitions(
   cxf_cli_tests PRIVATE CXF_CLI_PATH="$<TARGET_FILE:commissioning-fabric>"
 )
 
+add_subdirectory(contract)
+
 add_test(NAME cxf.unit COMMAND cxf_tests --suite unit)
 add_test(NAME cxf.property COMMAND cxf_tests --suite property)
 add_test(NAME cxf.randomized COMMAND cxf_tests --suite randomized)
@@ -51,6 +53,9 @@ add_test(NAME cxf.e2e_cli COMMAND cxf_cli_tests)
 # A library built with a sanitizer links only into a consumer built with it, so
 # the consumer is given the same sanitizer flags.
 set(cxf_package_consumer_flags)
+if(NOT MSVC)
+  list(APPEND cxf_package_consumer_flags -CxxCompiler "${CMAKE_CXX_COMPILER}")
+endif()
 if(CXF_ENABLE_ASAN)
   if(MSVC)
     list(APPEND cxf_package_consumer_flags -ConsumerCxxFlags "/fsanitize=address /Zi"

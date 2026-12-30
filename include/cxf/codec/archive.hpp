@@ -8,6 +8,7 @@
 #ifndef CXF_CODEC_ARCHIVE_HPP
 #define CXF_CODEC_ARCHIVE_HPP
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -505,12 +506,12 @@ template <typename T>
   if (!count.ok()) {
     return count.status();
   }
-  if (count.value() > kMaxCollectionItems) {
+  if (count.value() > kMaxItemsOf<T>) {
     return make_error(Code::kFieldTooLong, "collection exceeds the documented bound",
                       "items=" + std::to_string(count.value()));
   }
   v.clear();
-  v.reserve(count.value());
+  v.reserve(std::min<std::size_t>(count.value(), kMaxCollectionItems));
   for (std::uint32_t i = 0; i < count.value(); ++i) {
     T item{};
     const Status status = decode_field(archive, name, item);

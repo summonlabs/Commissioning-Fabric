@@ -748,6 +748,12 @@ Status read_freshness(const ParsedCommand& command, std::string_view key,
   if (!parsed.ok()) {
     return value_error(key, *value, parsed.code(), parsed.status().detail());
   }
+  // A request spells "not supplied" as zero, so a stated zero would silently
+  // become the default window.
+  if (parsed.value() == FreshnessWindow::of(Duration{})) {
+    return value_error(key, *value, Code::kFieldOutOfRange,
+                       "must be at least 1; leave the key out for the default");
+  }
   out = parsed.value();
   return Status::success();
 }

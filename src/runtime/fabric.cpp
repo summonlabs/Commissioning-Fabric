@@ -146,6 +146,84 @@ template <typename T>
   return out;
 }
 
+/// What an accepted request answered besides its digests. It is kept in the
+/// detail of the stored result, so that a replay repeats the ids, the digest and
+/// the state of the first answer however much the records have moved on since.
+struct StoredAnswer {
+  bool present{false};
+  LifecycleState state{LifecycleState::kDeclared};
+  EvidenceId evidence{};
+  PlanId plan{};
+  TokenId token{};
+  bool facility_changed{false};
+  /// The plan digest of an evaluation, the binding of a grant.
+  Digest digest{};
+  FreshnessWindow validity{};
+};
+
+[[nodiscard]] std::string write_answer(const RequestOutcome& outcome, const Digest& digest,
+                                       FreshnessWindow validity) {
+  std::string out = "state=" + std::string(state_name(outcome.state));
+  if (!outcome.evidence.is_zero()) {
+    out += " evidence=" + outcome.evidence.str();
+  }
+  if (!outcome.plan.is_zero()) {
+    out += " plan=" + outcome.plan.str();
+  }
+  if (!outcome.token.is_zero()) {
+    out += " token=" + outcome.token.str();
+    out += " validity=" + (validity.allows_all_time() ? std::string("never")
+                                                       : std::to_string(validity.window().nanos()));
+  }
+  if (outcome.facility_changed) {
+    out += " facility_changed=true";
+  }
+  if (!digest.empty()) {
+    out += " digest=" + digest.hex();
+  }
+  return out;
+}
+
+/// Read an answer back. A result stored before answers were kept has none.
+[[nodiscard]] StoredAnswer read_answer(std::string_view text) {
+  StoredAnswer answer;
+  for (const std::string_view part : split(text, ' ')) {
+    const std::size_t at = part.find('=');
+    if (at == std::string_view::npos) {
+      return StoredAnswer{};
+    }
+    const std::string_view key = part.substr(0, at);
+    const std::string_view value = part.substr(at + 1);
+    const Outcome<std::uint64_t> number = parse_u64(value);
+    if (key == "state") {
+      const Outcome<LifecycleState> state = parse_state(value);
+      if (!state.ok()) {
+        return StoredAnswer{};
+      }
+      answer.state = state.value();
+      answer.present = true;
+    } else if (key == "evidence" && number.ok()) {
+      answer.evidence = EvidenceId::from_value(number.value());
+    } else if (key == "plan" && number.ok()) {
+      answer.plan = PlanId::from_value(number.value());
+    } else if (key == "token" && number.ok()) {
+      answer.token = TokenId::from_value(number.value());
+    } else if (key == "facility_changed") {
+      answer.facility_changed = value == "true";
+    } else if (key == "digest") {
+      const Outcome<Digest> digest = Digest::parse(value);
+      if (digest.ok()) {
+        answer.digest = digest.value();
+      }
+    } else if (key == "validity") {
+      const Outcome<std::int64_t> nanos = parse_i64(value);
+      answer.validity = nanos.ok() ? FreshnessWindow::of(Duration::from_nanos(nanos.value()))
+                                   : FreshnessWindow::never();
+    }
+  }
+  return answer;
+}
+
 // ---------------------------------------------------------------------------
 // Canonical request bodies: the durable request digest is taken over exactly
 // these fields, so the same request content always maps to the same key.
@@ -515,7 +593,20 @@ struct EffectBody {
 }
 
 [[nodiscard]] bool placement_supplied(const PlacementBinding& placement) {
-  return placement.site.value() != 0 || placement.rack.value() != 0;
+  return placement.site.value() != 0 || placement.rack.value() != 0 ||
+         !placement.position.empty();
+}
+
+/// The asset itself is the same, whatever name the candidate was admitted under.
+[[nodiscard]] bool same_asset(const AssetIdentity& identity,
+                              const CommissioningCandidate& existing) {
+  if (existing.identity.has_value() && existing.identity->asset == identity.asset) {
+    return true;
+  }
+  CandidateDeclaration declared;
+  declared.registry_name = identity.registry_name;
+  declared.serial = identity.serial;
+  return declared_asset_conflicts(declared, existing);
 }
 
 [[nodiscard]] std::vector<DimensionStatus> dimension_statuses(const ReadinessReport& report) {
@@ -872,10 +963,16 @@ struct Fabric::Impl {
       }
       requests.insert(position, value);
     }
-    // Request identities are allocated in ascending order, so dropping the
-    // smallest retained identity drops the oldest result.
+    // The bound keeps the newest results. An identity may be the caller's own and
+    // says nothing about its age: the commit that published a result does.
     while (requests.size() > kMaxRetainedRequests) {
-      requests.erase(requests.begin());
+      auto oldest = requests.begin();
+      for (auto it = requests.begin(); it != requests.end(); ++it) {
+        if (it->commit < oldest->commit) {
+          oldest = it;
+        }
+      }
+      requests.erase(oldest);
     }
   }
 
@@ -981,7 +1078,8 @@ struct Fabric::Impl {
     return Status::success();
   }
 
-  [[nodiscard]] Status apply_entry(const GroupEntry& entry);
+  /// Apply one durable record, or only judge whether it could be applied.
+  [[nodiscard]] Status apply_entry(const GroupEntry& entry, bool judge_only = false);
 
   [[nodiscard]] Status apply_snapshot_group(const CommitGroup& group) {
     // A snapshot is a whole-state record: the target state starts empty so a
@@ -1199,6 +1297,16 @@ struct Fabric::Impl {
       push_entry(entries, RecordKind::kIdAllocators, allocators);
     }
 
+    // A record that recovery would refuse must never become durable: it would
+    // make every later open of the store fail.
+    for (const GroupEntry& entry : entries) {
+      const Status readable = apply_entry(entry, /*judge_only=*/true);
+      if (readable.failed()) {
+        return make_error(Code::kMalformedInput,
+                          "the request carries a value the store could not read back",
+                          readable.message());
+      }
+    }
     CommitGroup group;
     group.commit = sequence;
     group.epoch = meta.epoch;
@@ -1309,6 +1417,12 @@ struct Fabric::Impl {
     group.entries = std::move(entries);
 
     const std::vector<std::byte> body = encode_group(group);
+    // The snapshot replaces the only other copy of this state, so it is read the
+    // way recovery reads it before it is published.
+    const Outcome<CommitGroup> readable = decode_group(body);
+    if (!readable.ok()) {
+      return corrupt("the snapshot could not be read back", readable.status().message());
+    }
     const std::vector<std::byte> frame = encode_frame(FrameKind::kSnapshot, meta.commit, body);
     if (frame.empty()) {
       return make_error(Code::kInternalError, "the snapshot frame encoded to no bytes");
@@ -1344,8 +1458,8 @@ struct Fabric::Impl {
   /// staleness check, because the recorded answer is the durable truth about
   /// that request.
   template <typename Body>
-  [[nodiscard]] Status resolve_request(RequestId supplied, Body& body, Digest& digest,
-                                       ReplayCheck& check) {
+  [[nodiscard]] Status resolve_request(RequestKind kind, RequestId supplied, Body& body,
+                                       Digest& digest, ReplayCheck& check) {
     if (supplied.is_zero()) {
       RequestId id = allocators.request.next();
       while (request_result(id) != nullptr) {
@@ -1361,7 +1475,9 @@ struct Fabric::Impl {
       const RequestResult* stored = request_result(supplied);
       if (stored != nullptr) {
         const Digest supplied_digest = digest_of(body);
-        if (stored->request_digest != supplied_digest) {
+        // Two kinds of request can have the same fields, so the kind is part of
+        // what the identity was used for.
+        if (stored->kind != kind || stored->request_digest != supplied_digest) {
           return make_error(Code::kIdempotencyKeyReuse,
                             "the request identity was already used with different content",
                             "request=" + supplied.str() + " stored kind=" +
@@ -1389,13 +1505,22 @@ struct Fabric::Impl {
     outcome.state = state;
     outcome.commit = stored.commit;
     outcome.recorded_at = stored.recorded_at;
+    const StoredAnswer answer = read_answer(stored.detail);
+    if (answer.present) {
+      outcome.state = answer.state;
+      outcome.evidence = answer.evidence;
+      outcome.plan = answer.plan;
+      outcome.token = answer.token;
+      outcome.facility_changed = answer.facility_changed;
+    }
     return outcome;
   }
 
   /// Store the accepted outcome and publish the mutation as one commit group.
   [[nodiscard]] Outcome<RequestOutcome> finish_request(RequestOutcome outcome,
                                                        std::vector<GroupEntry> entries,
-                                                       Timestamp now) {
+                                                       Timestamp now, const Digest& digest = {},
+                                                       FreshnessWindow validity = {}) {
     const CommitSequence sequence = meta.commit.next();
     RequestResult result;
     result.request = outcome.request;
@@ -1403,6 +1528,7 @@ struct Fabric::Impl {
     result.request_digest = outcome.request_digest;
     result.accepted = true;
     result.code = Code::kOk;
+    result.detail = write_answer(outcome, digest, validity);
     result.effect_digest = outcome.effect_digest;
     result.commit = sequence;
     result.recorded_at = now;
@@ -1484,6 +1610,13 @@ struct Fabric::Impl {
       if (record.dimension != EvidenceDimension::kHealth) {
         continue;
       }
+      // Only an observation that found the asset healthy, taken no earlier than
+      // the activation itself, shows its effect. A claim shows nothing.
+      if (record.verdict != EvidenceVerdict::kSatisfied ||
+          source_authority(record.source) < source_authority(EvidenceSource::kImported) ||
+          record.observed_at < succeeded->consumed_at) {
+        continue;
+      }
       if (record.observed_sequence.value() <= succeeded->commit.value()) {
         continue;
       }
@@ -1495,6 +1628,43 @@ struct Fabric::Impl {
     return false;
   }
 
+  /// The dependencies a plan was derived from still resolve. A fact can move to
+  /// another generation without any facility generation moving with it.
+  [[nodiscard]] Status dependencies_hold(const CommissioningCandidate& candidate,
+                                         Code code) const {
+    if (!options.policy.is_required(EvidenceDimension::kDependency)) {
+      return Status::success();
+    }
+    const DependencyResolution resolution = resolve_dependencies(candidate, facility);
+    if (resolution.all_required_satisfied() && !resolution.any_ambiguous()) {
+      return Status::success();
+    }
+    return make_error(code, "a dependency no longer resolves at the generation it was planned at",
+                      "candidate=" + candidate.name);
+  }
+  /// The candidate that already took this asset into service, if there is one.
+  [[nodiscard]] const CommissioningCandidate* commissioned_elsewhere(
+      CandidateId id, const AssetIdentity& identity) const {
+    for (const CommissioningCandidate& existing : candidates) {
+      if (existing.id != id && existing.state == LifecycleState::kCommissioned &&
+          same_asset(identity, existing)) {
+        return &existing;
+      }
+    }
+    return nullptr;
+  }
+  [[nodiscard]] Status asset_is_free(CandidateId id,
+                                     const std::optional<AssetIdentity>& identity) const {
+    if (!identity.has_value()) {
+      return Status::success();
+    }
+    const CommissioningCandidate* existing = commissioned_elsewhere(id, *identity);
+    if (existing == nullptr) {
+      return Status::success();
+    }
+    return make_error(Code::kAssetAlreadyCommissioned,
+                      "the asset is already commissioned as another candidate", existing->name);
+  }
   /// Move a candidate to a target milestone through the state machine. A
   /// candidate already at or beyond the target keeps its state: a binding is
   /// recorded, but the lifecycle is never moved backwards.
@@ -1522,7 +1692,7 @@ struct Fabric::Impl {
 // Applying one durable record.
 // ---------------------------------------------------------------------------
 
-Status Fabric::Impl::apply_entry(const GroupEntry& entry) {
+Status Fabric::Impl::apply_entry(const GroupEntry& entry, bool judge_only) {
   switch (entry.kind) {
     case RecordKind::kFabricMeta: {
       FabricMeta value{};
@@ -1548,6 +1718,9 @@ Status Fabric::Impl::apply_entry(const GroupEntry& entry) {
       }
       if (value.commit < meta.commit) {
         return Status::success();  // an older generation of the same metadata
+      }
+      if (judge_only) {
+        return Status::success();
       }
       meta = value;
       return Status::success();
@@ -1582,6 +1755,9 @@ Status Fabric::Impl::apply_entry(const GroupEntry& entry) {
                            std::string(dependency_kind_name(fact.kind)) + " " + fact.name);
           }
         }
+      }
+      if (judge_only) {
+        return Status::success();
       }
       facility = value;
       return Status::success();
@@ -1636,6 +1812,9 @@ Status Fabric::Impl::apply_entry(const GroupEntry& entry) {
         return corrupt("a candidate record carries a non-canonical digest",
                        "id=" + value.id.str());
       }
+      if (judge_only) {
+        return Status::success();
+      }
       put_candidate(value);
       return Status::success();
     }
@@ -1651,6 +1830,9 @@ Status Fabric::Impl::apply_entry(const GroupEntry& entry) {
       const Status valid = validate_evidence(value);
       if (valid.failed()) {
         return corrupt("an evidence record is not valid", valid.message());
+      }
+      if (judge_only) {
+        return Status::success();
       }
       put_evidence(value);
       return Status::success();
@@ -1674,6 +1856,9 @@ Status Fabric::Impl::apply_entry(const GroupEntry& entry) {
         return corrupt("a plan record carries a report that does not match its digest",
                        "plan=" + value.id.str());
       }
+      if (judge_only) {
+        return Status::success();
+      }
       put_plan(value);
       return Status::success();
     }
@@ -1687,6 +1872,9 @@ Status Fabric::Impl::apply_entry(const GroupEntry& entry) {
           value.plan_digest.empty() || value.incarnation.is_zero() ||
           value.lifecycle.is_zero()) {
         return corrupt("an authority record is missing its binding", "id=" + value.id.str());
+      }
+      if (judge_only) {
+        return Status::success();
       }
       put_authority(value);
       return Status::success();
@@ -1705,6 +1893,9 @@ Status Fabric::Impl::apply_entry(const GroupEntry& entry) {
         return corrupt("a request result carries a non-canonical digest",
                        "request=" + value.request.str());
       }
+      if (judge_only) {
+        return Status::success();
+      }
       put_request(value);
       return Status::success();
     }
@@ -1717,6 +1908,9 @@ Status Fabric::Impl::apply_entry(const GroupEntry& entry) {
       const Status valid = validate_event(value);
       if (valid.failed()) {
         return corrupt("an event record is not valid", valid.message());
+      }
+      if (judge_only) {
+        return Status::success();
       }
       // Re-applying the same group must not duplicate its events, so an event
       // byte-identical to one already held at the same sequence is absorbed.
@@ -1744,6 +1938,9 @@ Status Fabric::Impl::apply_entry(const GroupEntry& entry) {
           value.change < allocators.change;
       if (regression) {
         return corrupt("an allocator record moves an identity allocator backwards");
+      }
+      if (judge_only) {
+        return Status::success();
       }
       allocators = value;
       return Status::success();
@@ -1924,7 +2121,8 @@ Outcome<RequestOutcome> Fabric::admit_candidate(const AdmitCandidateRequest& req
   }
 
   Impl::ReplayCheck check;
-  valid = state.resolve_request(request.request, body, digest, check);
+  valid = state.resolve_request(RequestKind::kAdmitCandidate, request.request, body, digest,
+                                check);
   if (valid.failed()) {
     return valid;
   }
@@ -2019,7 +2217,8 @@ Outcome<RequestOutcome> Fabric::bind_identity(const BindIdentityRequest& request
   }
 
   Impl::ReplayCheck check;
-  valid = state.resolve_request(request.request, body, digest, check);
+  valid = state.resolve_request(RequestKind::kBindIdentity, request.request, body, digest,
+                                check);
   if (valid.failed()) {
     return valid;
   }
@@ -2033,10 +2232,11 @@ Outcome<RequestOutcome> Fabric::bind_identity(const BindIdentityRequest& request
     return make_error(Code::kCandidateNotFound, "no such commissioning candidate",
                       request.candidate);
   }
-  // A declared or quarantined candidate may have its identity bound, and a
-  // candidate further along the chain may re-attest the identity it already
-  // carries: only a failed or cancelled candidate is refused.
-  if (!is_milestone_state(found->state) && found->state != LifecycleState::kQuarantined) {
+  // A declared candidate may have its identity bound, and a candidate further
+  // along the chain may re-attest the identity it already carries. A failed or
+  // cancelled candidate is refused, and so is a quarantined one: it leaves its
+  // quarantine by a release, which opens the new attempt.
+  if (!is_milestone_state(found->state)) {
     return make_error(Code::kStateNotAllowed,
                       "the candidate no longer accepts an identity binding",
                       std::string(state_name(found->state)));
@@ -2054,18 +2254,16 @@ Outcome<RequestOutcome> Fabric::bind_identity(const BindIdentityRequest& request
                       "the candidate already carries a different bound identity",
                       "candidate=" + found->name + " asset=" + found->identity->asset.str());
   }
-
-  const CommitSequence sequence = state.meta.commit.next();
-  CommissioningCandidate updated = *found;
-  const bool was_quarantined = updated.state == LifecycleState::kQuarantined;
-  valid = state.advance_candidate(updated, LifecycleState::kIdentified);
+  valid = state.asset_is_free(found->id, request.identity);
   if (valid.failed()) {
     return valid;
   }
-  if (was_quarantined) {
-    // The record may not claim to be quarantined while its state says otherwise.
-    updated.quarantine_reason = QuarantineReason::kNone;
-    updated.quarantine_detail.clear();
+
+  const CommitSequence sequence = state.meta.commit.next();
+  CommissioningCandidate updated = *found;
+  valid = state.advance_candidate(updated, LifecycleState::kIdentified);
+  if (valid.failed()) {
+    return valid;
   }
   updated.identity = request.identity;
   updated.revision = updated.revision.next();
@@ -2114,7 +2312,8 @@ Outcome<RequestOutcome> Fabric::bind_placement(const BindPlacementRequest& reque
   }
 
   Impl::ReplayCheck check;
-  valid = state.resolve_request(request.request, body, digest, check);
+  valid = state.resolve_request(RequestKind::kBindPlacement, request.request, body, digest,
+                                check);
   if (valid.failed()) {
     return valid;
   }
@@ -2142,8 +2341,26 @@ Outcome<RequestOutcome> Fabric::bind_placement(const BindPlacementRequest& reque
   if (valid.failed()) {
     return valid;
   }
+  const PlacementBinding& seen = attestation->placement;
+  if (placement_supplied(seen) &&
+      (seen.site != request.placement.site || seen.rack != request.placement.rack ||
+       seen.position != request.placement.position)) {
+    return make_error(Code::kFieldConflict, "the attestation observed another placement",
+                      "evidence=" + attestation->id.str());
+  }
+  // The attestation is live, so it was taken under the current topology: that is
+  // what a binding without a topology was read from, and no other can be right.
+  PlacementBinding placement = request.placement;
+  if (placement.topology.is_zero()) {
+    placement.topology = attestation->generations.topology;
+  } else if (placement.topology != state.facility.generations.topology) {
+    return make_error(Code::kEvidenceGenerationMismatch,
+                      "the placement was read from another topology generation",
+                      "placement=" + placement.topology.str() + " facility=" +
+                          state.facility.generations.topology.str());
+  }
   bool rebound = false;
-  if (found->placement.has_value() && !same_placement(*found->placement, request.placement)) {
+  if (found->placement.has_value() && !same_placement(*found->placement, placement)) {
     // A placement may only be re-bound when the topology it was read from has
     // moved: otherwise the two bindings contradict each other.
     if (found->placement->topology == state.facility.generations.topology) {
@@ -2160,7 +2377,7 @@ Outcome<RequestOutcome> Fabric::bind_placement(const BindPlacementRequest& reque
   if (valid.failed()) {
     return valid;
   }
-  updated.placement = request.placement;
+  updated.placement = placement;
   updated.revision = updated.revision.next();
   updated.generations = state.facility.generations;
   updated.updated_at = now;
@@ -2171,7 +2388,7 @@ Outcome<RequestOutcome> Fabric::bind_placement(const BindPlacementRequest& reque
   std::string detail = "candidate=" + updated.name + " site=" +
                        request.placement.site.str() + " rack=" +
                        request.placement.rack.str() + " topology=" +
-                       request.placement.topology.str();
+                       placement.topology.str();
   if (rebound) {
     detail.append(" rebound=true");
   }
@@ -2241,7 +2458,8 @@ Outcome<RequestOutcome> Fabric::submit_evidence(const SubmitEvidenceRequest& req
   }
 
   Impl::ReplayCheck check;
-  valid = state.resolve_request(request.request, body, digest, check);
+  valid = state.resolve_request(RequestKind::kSubmitEvidence, request.request, body, digest,
+                                check);
   if (valid.failed()) {
     return valid;
   }
@@ -2289,9 +2507,16 @@ Outcome<RequestOutcome> Fabric::submit_evidence(const SubmitEvidenceRequest& req
     }
   }
 
+  // A zero freshness window is the request's "not supplied" spelling; the
+  // configured default is what the operator asked the runtime to apply.
+  const FreshnessWindow freshness = request.freshness == FreshnessWindow::of(Duration{})
+                                        ? state.options.default_evidence_freshness
+                                        : request.freshness;
   // Contradictory live evidence is not resolved by preferring one record: the
-  // observation is recorded and the candidate is quarantined.
-  if (source_authority(request.source) >= source_authority(EvidenceSource::kImported)) {
+  // observation is recorded and the candidate is quarantined. An observation
+  // that is already expired when it arrives contradicts nothing that is live.
+  if (source_authority(request.source) >= source_authority(EvidenceSource::kImported) &&
+      !freshness.is_expired(request.observed_at, now)) {
     for (const EvidenceRecord& record : held) {
       if (record.dimension != request.dimension || record.subject != request.subject) {
         continue;
@@ -2324,7 +2549,7 @@ Outcome<RequestOutcome> Fabric::submit_evidence(const SubmitEvidenceRequest& req
       contradiction.source_name = request.source_name;
       contradiction.detail = request.detail;
       contradiction.observed_at = request.observed_at;
-      contradiction.freshness = request.freshness;
+      contradiction.freshness = freshness;
       contradiction.observed_sequence = ObservationSequence::from_value(sequence.value());
       contradiction.generations = state.facility.generations;
       contradiction.placement = request.placement;
@@ -2406,11 +2631,7 @@ Outcome<RequestOutcome> Fabric::submit_evidence(const SubmitEvidenceRequest& req
   record.source_name = request.source_name;
   record.detail = request.detail;
   record.observed_at = request.observed_at;
-  // A zero freshness window is the request's "not supplied" spelling; the
-  // configured default is what the operator asked the runtime to apply.
-  record.freshness = request.freshness == FreshnessWindow::of(Duration{})
-                         ? state.options.default_evidence_freshness
-                         : request.freshness;
+  record.freshness = freshness;
   record.observed_sequence = ObservationSequence::from_value(sequence.value());
   record.generations = state.facility.generations;
   record.placement = request.placement;
@@ -2462,7 +2683,8 @@ Outcome<ReadinessResult> Fabric::evaluate_readiness(const EvaluateReadinessReque
   }
 
   Impl::ReplayCheck check;
-  Status valid = state.resolve_request(request.request, body, digest, check);
+  Status valid = state.resolve_request(RequestKind::kEvaluateReadiness, request.request, body,
+                                       digest, check);
   if (valid.failed()) {
     return valid;
   }
@@ -2477,6 +2699,8 @@ Outcome<ReadinessResult> Fabric::evaluate_readiness(const EvaluateReadinessReque
     }
     ReadinessResult replay;
     replay.outcome = outcome.value();
+    replay.plan = replay.outcome.plan;
+    replay.plan_digest = read_answer(check.stored.detail).digest;
     if (found != nullptr) {
       // The plan this request recorded is identified by the commit the stored
       // result names, so the replay repeats the plan digest the caller needs to
@@ -2515,6 +2739,10 @@ Outcome<ReadinessResult> Fabric::evaluate_readiness(const EvaluateReadinessReque
     // have been observed after the activation was reported.
     if (report.ready && state.activation_effect_observed(updated.id, now, held)) {
       target = LifecycleState::kCommissioned;
+      valid = state.asset_is_free(updated.id, updated.identity);
+      if (valid.failed()) {
+        return valid;
+      }
     }
   } else if (is_milestone_state(report.furthest_state) &&
              state_rank(updated.state) < state_rank(LifecycleState::kHealthValidated) &&
@@ -2600,7 +2828,7 @@ Outcome<ReadinessResult> Fabric::evaluate_readiness(const EvaluateReadinessReque
   outcome.plan = plan.id;
   outcome.state = updated.state;
   const Outcome<RequestOutcome> stored =
-      state.finish_request(outcome, std::move(entries), now);
+      state.finish_request(outcome, std::move(entries), now, updated.last_plan_digest);
   if (!stored.ok()) {
     return stored.status();
   }
@@ -2628,7 +2856,8 @@ Outcome<ActivationGrant> Fabric::authorize_activation(
   }
 
   Impl::ReplayCheck check;
-  Status valid = state.resolve_request(request.request, body, digest, check);
+  Status valid = state.resolve_request(RequestKind::kAuthorizeActivation, request.request, body,
+                                       digest, check);
   if (valid.failed()) {
     return valid;
   }
@@ -2643,7 +2872,15 @@ Outcome<ActivationGrant> Fabric::authorize_activation(
     }
     ActivationGrant replay;
     replay.outcome = outcome.value();
-    if (found != nullptr) {
+    const StoredAnswer answer = read_answer(check.stored.detail);
+    if (answer.present) {
+      replay.token = answer.token;
+      replay.plan = answer.plan;
+      replay.candidate = found != nullptr ? found->id : CandidateId{};
+      replay.binding = answer.digest;
+      replay.issued_at = check.stored.recorded_at;
+      replay.validity = answer.validity;
+    } else if (found != nullptr) {
       const ActivationAuthority* recorded =
           state.authority_at_commit(found->id, check.stored.commit);
       if (recorded != nullptr) {
@@ -2686,6 +2923,14 @@ Outcome<ActivationGrant> Fabric::authorize_activation(
       return usable;
     }
     return make_error(Code::kPlanStale, usable.detail(), usable.context());
+  }
+  valid = state.dependencies_hold(*found, Code::kPlanStale);
+  if (valid.failed()) {
+    return valid;
+  }
+  valid = state.asset_is_free(found->id, found->identity);
+  if (valid.failed()) {
+    return valid;
   }
 
   const CommitSequence sequence = state.meta.commit.next();
@@ -2751,8 +2996,8 @@ Outcome<ActivationGrant> Fabric::authorize_activation(
   outcome.token = authority.id;
   outcome.plan = plan->id;
   outcome.state = updated.state;
-  const Outcome<RequestOutcome> stored =
-      state.finish_request(outcome, std::move(entries), now);
+  const Outcome<RequestOutcome> stored = state.finish_request(
+      outcome, std::move(entries), now, compute_authority_binding(authority), authority.validity);
   if (!stored.ok()) {
     return stored.status();
   }
@@ -2794,7 +3039,8 @@ Outcome<RequestOutcome> Fabric::report_activation(const ReportActivationRequest&
   }
 
   Impl::ReplayCheck check;
-  valid = state.resolve_request(request.request, body, digest, check);
+  valid = state.resolve_request(RequestKind::kReportActivation, request.request, body, digest,
+                                check);
   if (valid.failed()) {
     return valid;
   }
@@ -2810,6 +3056,13 @@ Outcome<RequestOutcome> Fabric::report_activation(const ReportActivationRequest&
   }
 
   const Timestamp now = state.clock->now();
+  if (request.observed_at > now) {
+    return make_error(Code::kFieldOutOfRange, "an activation cannot be observed in the future",
+                      "observed_at=" + request.observed_at.to_rfc3339());
+  }
+  // A report that names no instant was observed when it was made.
+  const Timestamp observed_at =
+      request.observed_at == Timestamp::epoch() ? now : request.observed_at;
   const ActivationAuthority* held = state.authority_by_id(request.token);
   if (held == nullptr || held->candidate != found->id) {
     return make_error(Code::kAuthorityTokenInvalid,
@@ -2824,6 +3077,10 @@ Outcome<RequestOutcome> Fabric::report_activation(const ReportActivationRequest&
   // Revalidation is the fence: generation movement, supersession, consumption
   // and expiry are all decided against live state here.
   valid = validate_authority(*held, *found, state.facility.generations, now);
+  if (valid.failed()) {
+    return valid;
+  }
+  valid = state.dependencies_hold(*found, Code::kFencingTokenStale);
   if (valid.failed()) {
     return valid;
   }
@@ -2843,7 +3100,7 @@ Outcome<RequestOutcome> Fabric::report_activation(const ReportActivationRequest&
       break;
     case ActivationResultKind::kFailed:
       authority.consumed = true;
-      authority.consumed_at = request.observed_at;
+      authority.consumed_at = observed_at;
       authority.last_result = ActivationResultKind::kFailed;
       valid = require_transition(updated.state, LifecycleState::kFailed);
       if (valid.failed()) {
@@ -2855,11 +3112,11 @@ Outcome<RequestOutcome> Fabric::report_activation(const ReportActivationRequest&
       updated.lifecycle = updated.lifecycle.next();
       kind = EventKind::kFailed;
       detail = "result=failed token=" + authority.id.str() +
-               " observed_at=" + request.observed_at.to_rfc3339();
+               " observed_at=" + observed_at.to_rfc3339();
       break;
     case ActivationResultKind::kSucceeded:
       authority.consumed = true;
-      authority.consumed_at = request.observed_at;
+      authority.consumed_at = observed_at;
       authority.last_result = ActivationResultKind::kSucceeded;
       valid = require_transition(updated.state, LifecycleState::kActivating);
       if (valid.failed()) {
@@ -2869,7 +3126,7 @@ Outcome<RequestOutcome> Fabric::report_activation(const ReportActivationRequest&
       updated.attempt.state = LifecycleState::kActivating;
       updated.lifecycle = updated.lifecycle.next();
       detail = "result=succeeded token=" + authority.id.str() +
-               " observed_at=" + request.observed_at.to_rfc3339();
+               " observed_at=" + observed_at.to_rfc3339();
       break;
   }
   if (!request.detail.empty()) {
@@ -2929,7 +3186,8 @@ Outcome<RequestOutcome> Fabric::quarantine(const QuarantineRequest& request) {
   }
 
   Impl::ReplayCheck check;
-  valid = state.resolve_request(request.request, body, digest, check);
+  valid = state.resolve_request(RequestKind::kQuarantine, request.request, body, digest,
+                                check);
   if (valid.failed()) {
     return valid;
   }
@@ -3005,7 +3263,8 @@ Outcome<RequestOutcome> Fabric::release_quarantine(const ReleaseQuarantineReques
   }
 
   Impl::ReplayCheck check;
-  valid = state.resolve_request(request.request, body, digest, check);
+  valid = state.resolve_request(RequestKind::kReleaseQuarantine, request.request, body, digest,
+                                check);
   if (valid.failed()) {
     return valid;
   }
@@ -3109,7 +3368,8 @@ Outcome<RequestOutcome> Fabric::cancel(const CancelRequest& request) {
   }
 
   Impl::ReplayCheck check;
-  valid = state.resolve_request(request.request, body, digest, check);
+  valid = state.resolve_request(RequestKind::kCancel, request.request, body, digest,
+                                check);
   if (valid.failed()) {
     return valid;
   }
@@ -3202,7 +3462,8 @@ Outcome<RequestOutcome> Fabric::record_facility_change(const FacilityChangeReque
   }
 
   Impl::ReplayCheck check;
-  valid = state.resolve_request(request.request, body, digest, check);
+  valid = state.resolve_request(RequestKind::kRecordFacilityChange, request.request, body, digest,
+                                check);
   if (valid.failed()) {
     return valid;
   }
@@ -3410,8 +3671,11 @@ Outcome<StatusView> Fabric::status(std::string_view candidate_name) const {
     view.authority_valid = false;
     view.authority_note = "no activation authority has been issued for this candidate";
   } else {
-    const Status valid =
+    Status valid =
         validate_authority(*authority, *found, state.facility.generations, state.clock->now());
+    if (valid.ok()) {
+      valid = state.dependencies_hold(*found, Code::kFencingTokenStale);
+    }
     view.authority_outstanding = !authority->consumed;
     view.authority_valid = valid.ok();
     view.authority_note = valid.ok() ? describe_authority(*authority) : valid.message();

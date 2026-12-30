@@ -147,8 +147,12 @@ CXF_TEST(adversarial, a_very_long_store_path) {
   cxf::test::TempDirectory home("path-long");
   REQUIRE(home.ok());
   std::string deep = home.path();
+  // Five equal segments end just below 240 bytes, whatever the length of the
+  // temporary folder of this machine is.
+  REQUIRE(deep.size() < 180);
+  const std::size_t segment = (238 - deep.size()) / 5;
   for (int i = 0; i < 5; ++i) {
-    deep += "/segment-" + std::to_string(i) + std::string(24, 'x');
+    deep += "/segment-" + std::to_string(i) + std::string(segment - 10, 'x');
   }
   CHECK(deep.size() > 200);
   CHECK(deep.size() < 240);

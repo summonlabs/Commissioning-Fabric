@@ -69,12 +69,6 @@ namespace {
   return out;
 }
 
-[[nodiscard]] std::wstring environment_name(std::wstring_view entry) {
-  const std::size_t at = entry.find(L'=');
-  return at == std::wstring_view::npos ? std::wstring(entry)
-                                       : std::wstring(entry.substr(0, at));
-}
-
 /// Build a sorted UTF-16 environment block. An empty block is a valid
 /// environment with no variables.
 [[nodiscard]] std::vector<wchar_t> build_environment_block(const ChildOptions& options) {
@@ -163,7 +157,7 @@ ChildProcess::ChildProcess(ChildProcess&& other) noexcept
 #if defined(_WIN32)
     : process_(other.process_),
 #else
-    : pid_(other.pid_),
+    : child_(other.child_),
 #endif
       pid_(other.pid_),
       exit_code_(other.exit_code_),
@@ -177,7 +171,7 @@ ChildProcess::ChildProcess(ChildProcess&& other) noexcept
 #if defined(_WIN32)
   other.process_ = -1;
 #else
-  other.pid_ = -1;
+  other.child_ = -1;
 #endif
   other.pid_ = 0;
 }
@@ -193,8 +187,8 @@ ChildProcess& ChildProcess::operator=(ChildProcess&& other) noexcept {
     process_ = other.process_;
     other.process_ = -1;
 #else
-    pid_ = other.pid_;
-    other.pid_ = -1;
+    child_ = other.child_;
+    other.child_ = -1;
 #endif
     pid_ = other.pid_;
     exit_code_ = other.exit_code_;
@@ -222,7 +216,7 @@ bool ChildProcess::started() const noexcept {
 #if defined(_WIN32)
   return process_ != -1;
 #else
-  return pid_ > 0;
+  return child_ > 0;
 #endif
 }
 
@@ -449,7 +443,7 @@ Outcome<ChildProcess> ChildProcess::start(const ChildOptions& options) {
   if (err_pipe[0] >= 0) {
     ::close(err_pipe[1]);
   }
-  child.pid_ = pid;
+  child.child_ = pid;
   child.pid_ = static_cast<std::uint64_t>(pid);
   if (options.capture_stdout) {
     const int fd = out_pipe[0];
@@ -476,8 +470,8 @@ bool ChildProcess::running() const {
     return false;
   }
   int status = 0;
-  const pid_t result = ::waitpid(pid_, &status, WNOHANG);
-  if (result == pid_) {
+  const pid_t result = ::waitpid(child_, &status, WNOHANG);
+  if (result == child_) {
     const_cast<ChildProcess*>(this)->reaped_ = true;
     const_cast<ChildProcess*>(this)->wait_status_ = status;
     return false;
@@ -508,7 +502,7 @@ Outcome<int> ChildProcess::wait() {
 #else
   int status = wait_status_;
   if (!reaped_) {
-    if (::waitpid(pid_, &status, 0) != pid_) {
+    if (::waitpid(child_, &status, 0) != child_) {
       return make_error(Code::kInternalError, "waiting for the child failed");
     }
     wait_status_ = status;
@@ -543,7 +537,7 @@ Status ChildProcess::terminate() {
     }
   }
 #else
-  if (::kill(pid_, SIGKILL) != 0) {
+  if (::kill(child_, SIGKILL) != 0) {
     return make_error(Code::kInternalError, "terminating the child failed");
   }
 #endif

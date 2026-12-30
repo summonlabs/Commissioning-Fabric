@@ -33,6 +33,26 @@ constexpr std::uint64_t kMaxJournalReadBytes = 512ull * 1024ull * 1024ull;
 // itself is kFrameHeaderBytes. See record_io.cpp for the complete frame layout.
 constexpr std::size_t kBodyLengthOffset = 4 + 2 + 2 + 2 + 8;
 
+/// True when a complete and verified frame begins behind the first byte. A torn
+/// write is the last thing in a journal, so such a frame means that the bytes in
+/// front of it were damaged, and that dropping them would drop commits.
+[[nodiscard]] bool intact_frame_follows(std::span<const std::byte> bytes) {
+  for (std::size_t at = 1; at + kFrameHeaderBytes <= bytes.size(); ++at) {
+    if (get_le32(bytes.data() + at) == kFrameMagic &&
+        decode_frame(bytes.subspan(at)).status == FrameStatus::kOk) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// True when only the body of the frame fails to verify. A header that names an
+/// unknown format, kind or reserved value was written that way.
+[[nodiscard]] bool only_body_is_damaged(std::span<const std::byte> bytes,
+                                        const Status& error) noexcept {
+  return get_le32(bytes.data()) == kFrameMagic && error.code() == Code::kStorageCorrupt;
+}
+
 [[nodiscard]] Status journal_not_open(const fs::Path& path) {
   return make_error(Code::kPreconditionViolated, "journal is not open", path);
 }
@@ -79,6 +99,12 @@ Outcome<Journal> Journal::open(const fs::Path& path) {
 Status Journal::append(std::span<const std::byte> bytes) {
   if (!file_.valid()) {
     return journal_not_open(path_);
+  }
+  // Recovery reads at most kMaxJournalReadBytes. A commit beyond that would be
+  // acknowledged and then make the store impossible to open.
+  if (bytes.size() > kMaxJournalReadBytes || bytes_ > kMaxJournalReadBytes - bytes.size()) {
+    return make_error(Code::kFieldTooLong, "journal has reached the accepted read bound",
+                      path_ + " bytes=" + std::to_string(bytes_));
   }
   // Write at the tracked end of the journal rather than through File::append.
   // File::append writes at the handle's current position, and File::read_at
@@ -239,7 +265,7 @@ Status Journal::read_all(std::vector<DecodedFrame>& frames, std::uint64_t& disca
       continue;
     }
     const auto left = static_cast<std::uint64_t>(data.size() - offset);
-    if (decoded.status == FrameStatus::kIncomplete) {
+    if (decoded.status == FrameStatus::kIncomplete && !intact_frame_follows(remaining)) {
       // The writer publishes a frame only after reading it back, so a frame that
       // is still incomplete at the end of the journal is a torn write, not
       // authority.
@@ -249,7 +275,9 @@ Status Journal::read_all(std::vector<DecodedFrame>& frames, std::uint64_t& disca
       return Status::success();
     }
     const auto declared = static_cast<std::uint64_t>(decoded.frame.bytes_consumed);
-    if (declared == left && declared > kFrameHeaderBytes) {
+    if (decoded.status == FrameStatus::kInvalid && declared == left &&
+        declared > kFrameHeaderBytes && only_body_is_damaged(remaining, decoded.error) &&
+        !intact_frame_follows(remaining)) {
       // The frame claims to end exactly at the end of the journal and its bytes
       // do not verify: the shape a torn write of the final frame leaves behind.
       frames = std::move(decoded_frames);
